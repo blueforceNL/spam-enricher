@@ -36,7 +36,7 @@ def create_default_configuration(path):
 	}
 
 	config_object["MODULES"] = {
-		"names" : DEFAULT_ENRICHER_LIST
+		"names" : DEFAULT_MODULES
 	}
 
 	config_object["vpnapi"] = {

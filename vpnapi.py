@@ -1,24 +1,30 @@
 import urllib.request
 import datetime
 import json
+from contextlib import closing
 
 # ----------------------------------------------------------|
 # Database functions.                                       |
 # ----------------------------------------------------------|
 
-# Executes a mutation query (INSERT, UPDATE, etc) to the MySQL database server.
+# Executes a mutation query (INSERT, UPDATE, etc) to the MySQL database server. Requires to be parameterized for SQL injection protection.
 def execute_mutation_sql_query(db, q, params):
-	cursorObject = db.cursor()
-	cursorObject.execute(q, params)
-	db.commit()
-	return cursorObject.lastrowid
+	with closing(db.cursor()) as cursorObject:
+		try:
+			cursorObject.execute(q, params)
+			db.commit()
+			return cursorObject.lastrowid
+		except Exception:
+			db.rollback()
+			raise
 
-# Executes a SELECT query that returns results.
-def execute_select_sql_query(db, q):
-	cursorObject = db.cursor(buffered=True)
-	cursorObject.execute(q)
-	db.commit()
-	return cursorObject.fetchall()
+# Executes a SELECT query that returns results. Also a parameterized function to safeguard against SQL injection.
+def execute_select_sql_query(db, q, params):
+	with closing(db.cursor(buffered=True)) as cursorObject:
+		cursorObject.execute(q, params)
+		rows = cursorObject.fetchall()
+		db.commit()
+		return rows
 
 # ----------------------------------------------------------|
 # VPNAPI.io specific functions.                             |
@@ -30,14 +36,14 @@ def vpnapi_io_enrich(api_key, ip):
 	try:
 		f = urllib.request.urlopen("https://vpnapi.io/api/%s?key=%s" % (ip, api_key))
 	except urllib.error.HTTPError:
-		return (f.status, None)
+		return (0, None)
 
 	# Load JSON output into dictionary and return it.
 	return (f.status, json.loads(f.read()))
 
 # Gets the latest timestamp in which an IP-address most recently enriched by VPNAPI.io.
 def get_vpnapi_io_latest_timestamp(database, ip):
-	ip_results = execute_select_sql_query(database, "SELECT MAX(response_time) FROM vpnapi WHERE INET_NTOA(ip_address) = '%s'" % ip)
+	ip_results = execute_select_sql_query(database, "SELECT MAX(response_time) FROM vpnapi WHERE ip_address = INET_ATON(%s)", (ip,))
 	if len(ip_results) == 0:
 		# No timestamp found, so this IP-address probably has never been enriched before.
 		return None

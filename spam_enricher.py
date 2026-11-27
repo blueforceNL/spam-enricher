@@ -17,6 +17,7 @@ import logging
 import ipaddress
 import validators
 import importlib
+from contextlib import closing
 from systemd import journal
 from enricher_config import load_or_create_config,convert_csv_to_list
 
@@ -26,19 +27,24 @@ MAX_BLOCK_SIZE = 500
 # Database functions.                                       |
 # ----------------------------------------------------------|
 
-# Executes a mutation query (INSERT, UPDATE, etc) to the MySQL database server.
+# Executes a mutation query (INSERT, UPDATE, etc) to the MySQL database server. Requires to be parameterized for SQL injection protection.
 def execute_mutation_sql_query(db, q, params):
-	cursorObject = db.cursor()
-	cursorObject.execute(q, params)
-	db.commit()
-	return cursorObject.lastrowid
+	with closing(db.cursor()) as cursorObject:
+		try:
+			cursorObject.execute(q, params)
+			db.commit()
+			return cursorObject.lastrowid
+		except Exception:
+			db.rollback()
+			raise
 
-# Executes a SELECT query that returns results.
-def execute_select_sql_query(db, q):
-	cursorObject = db.cursor(buffered=True)
-	cursorObject.execute(q)
-	db.commit()
-	return cursorObject.fetchall()
+# Executes a SELECT query that returns results. Also a parameterized function to safeguard against SQL injection.
+def execute_select_sql_query(db, q, params):
+	with closing(db.cursor(buffered=True)) as cursorObject:
+		cursorObject.execute(q, params)
+		rows = cursorObject.fetchall()
+		db.commit()
+		return rows
 
 # -----------------------------------------------------------
 
@@ -110,7 +116,7 @@ def get_indicator_type(ioc):
 
 # Obtains the number of entries currently in the inactive queue. Needed to keep the backlog under control.
 def get_number_of_inactive_entries():
-	count_result = execute_select_sql_query(database, "SELECT COUNT(*) FROM inactive_enricher_queue")
+	count_result = execute_select_sql_query(database, "SELECT COUNT(*) FROM inactive_enricher_queue", ())
 	count = count_result[0][0]
 	return count
 
@@ -119,7 +125,7 @@ def get_number_of_inactive_entries():
 def check_and_reset_quotas(enrichers):
 	for enricher,params in enrichers.items():
 		# Get the enricher state currently in the database.
-		result = execute_select_sql_query(database, "SELECT id,name,quota,last_quota_reset FROM enricher_state WHERE name = '%s'" % enricher)
+		result = execute_select_sql_query(database, "SELECT id,name,quota,last_quota_reset FROM enricher_state WHERE name = %s", (enricher,))
 		if len(result) == 0:
 			# Enricher state does not exist yet, so create it.
 			query = "INSERT INTO enricher_state (name,quota,last_request) VALUES (%s,%s,NOW())"
@@ -151,7 +157,7 @@ def check_and_reset_quotas(enrichers):
 
 			if has_been_reset:
 				# The quota was reset. Now get the first 'quota' entries from the inactive queue and move them back to the end of the primary queue.
-				inactive_entries_result = execute_select_sql_query(database, "SELECT id,indicator,mail_id FROM inactive_enricher_queue WHERE enrichers = '%s' ORDER BY id LIMIT %i" % (enricher, int(params[2])))
+				inactive_entries_result = execute_select_sql_query(database, "SELECT id,indicator,mail_id FROM inactive_enricher_queue WHERE enrichers = %s ORDER BY id LIMIT %s", (enricher, int(params[2])))
 				for queue_entry in inactive_entries_result:
 					# Get queue entry parameters.
 					id = queue_entry[0]
@@ -257,6 +263,13 @@ for enricher in convert_csv_to_list(modules_config["names"]):
 		supported_types = convert_csv_to_list(specific_config["supported_types"])
 		quota = int(specific_config["quota"]) if "quota" in specific_config else "not configured"
 		delay = int(specific_config["delay"]) if "delay" in specific_config else "not configured"
+
+		# Check if the procedure is valid before storing it.
+		if not proc:
+			logger.error("Failed to detect enricher procedure in module: %s! Storing as disabled." % enricher)
+			enabled = False
+
+		# Store detected module as enricher.
 		enrichers[enricher] = (enabled, supported_types, quota, delay, proc)
 
 # Test whether we requested a list of enrichers.
@@ -301,7 +314,7 @@ while True:
 	try:
 		# Query the enricher_queue table to check for new entries. We pick the ones with the lowest ID to process first.
 		# To avoid doing too many database queries, we select up to 5 new queue items in one query.
-		queue_entries_result = execute_select_sql_query(database, "SELECT id,indicator,enrichers,mail_id FROM enricher_queue ORDER BY id LIMIT %i" % int(enricher_config["queue_block_size"]))
+		queue_entries_result = execute_select_sql_query(database, "SELECT id,indicator,enrichers,mail_id FROM enricher_queue ORDER BY id LIMIT %s", (int(enricher_config["queue_block_size"]),))
 		for queue_entry in queue_entries_result:
 			id = queue_entry[0]
 			indicator = queue_entry[1]
@@ -327,7 +340,7 @@ while True:
 					params = enrichers[enricher]
 					if type in params[1]:
 						# Get the current state for this enricher.
-						state_result = execute_select_sql_query(database, "SELECT id,quota,last_request FROM enricher_state WHERE name = '%s'" % enricher)
+						state_result = execute_select_sql_query(database, "SELECT id,quota,last_request FROM enricher_state WHERE name = %s", (enricher,))
 						if len(state_result) == 0:
 							logger.error("Unexpected error: state for enricher: %s is missing from the database! Disabling the enricher." % enricher)
 							enrichers[enricher] = (False, params[1], params[2], params[3], params[4])
@@ -385,7 +398,7 @@ while True:
 		# If one or more enrichers have available quota, check the inactive entries queue to see if anything can be shifted back to the active queue for processing.
 		for enricher,params in enrichers.items():
 			# Get the current state for this enricher.
-			state_result = execute_select_sql_query(database, "SELECT id,quota,last_request FROM enricher_state WHERE name = '%s'" % enricher)
+			state_result = execute_select_sql_query(database, "SELECT id,quota,last_request FROM enricher_state WHERE name = %s", (enricher,))
 			if len(state_result) == 0:
 				logger.error("Unexpected error: state for enricher: %s is missing from the database! Disabling the enricher." % enricher)
 				enrichers[enricher] = (False, params[1], params[2], params[3], params[4])
@@ -401,7 +414,7 @@ while True:
 
 			# Check available quota against what is already inside the active queue for this enricher.
 			# If this is less than the still available quota, we can still move some over from the inactive queue but the number needs to be adjusted.
-			queue_entries_result = execute_select_sql_query(database, "SELECT COUNT(*) FROM enricher_queue WHERE enrichers ='%s'" % enricher)
+			queue_entries_result = execute_select_sql_query(database, "SELECT COUNT(*) FROM enricher_queue WHERE enrichers = %s", (enricher,))
 			if len(queue_entries_result) != 1:
 				logger.error("Executed COUNT(*) query but did not receive a single entry! This should not happen.")
 				continue
@@ -419,7 +432,7 @@ while True:
 				current_quota = MAX_BLOCK_SIZE
 
 			# Still here, so there is quota remaining. Query the inactive queue for entries specifying this enricher.
-			inactive_entries_result = execute_select_sql_query(database, "SELECT id,indicator,mail_id FROM inactive_enricher_queue WHERE enrichers = '%s' ORDER BY id LIMIT %i" % (enricher, current_quota))
+			inactive_entries_result = execute_select_sql_query(database, "SELECT id,indicator,mail_id FROM inactive_enricher_queue WHERE enrichers = %s ORDER BY id LIMIT %s", (enricher, current_quota))
 			for queue_entry in inactive_entries_result:
 				# Get queue entry parameters.
 				id = queue_entry[0]
@@ -444,7 +457,7 @@ while True:
 		num_inactive = get_number_of_inactive_entries()
 		if num_inactive > max_inactive_queue:
 			num_to_remove = num_inactive - max_inactive_queue
-			ids_result = execute_select_sql_query(database, "SELECT id FROM inactive_enricher_queue ORDER BY id LIMIT %i" % num_to_remove)
+			ids_result = execute_select_sql_query(database, "SELECT id FROM inactive_enricher_queue ORDER BY id LIMIT %s", (num_to_remove,))
 			if len(ids_result) > 0:
 				max_id = ids_result[-1][0]
 				execute_mutation_sql_query(database, "DELETE FROM inactive_enricher_queue WHERE id <= %s", (max_id,))
